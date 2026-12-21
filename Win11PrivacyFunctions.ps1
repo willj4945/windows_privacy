@@ -6,19 +6,261 @@ function Log($msg) {
     }
 }
 
+# =============================================================================
+# Change tracking (powers Restore Defaults)
+# Before the toolkit changes a registry value, service, scheduled task, Defender
+# preference or Windows feature, it records what was there first. Restore-Default
+# replays that record to put back exactly the original state, and touches
+# nothing the toolkit didn't change.
+#
+# Only the FIRST original value of each item is kept, so applying a setting
+# twice (or across several runs) still restores the pre-toolkit state.
+#
+# The record lives in HKLM:\SOFTWARE\Win11PrivacyToolkit, which only
+# administrators can write. A file in ProgramData would let a standard user
+# plant entries that an elevated Restore would then apply.
+# =============================================================================
+
+$script:ChangeBackupKey       = 'HKLM:\SOFTWARE\Win11PrivacyToolkit'
+$script:ChangeBackupValueName = 'ChangeBackup'
+
+function Read-ChangeBackupStore {
+    (Get-ItemProperty -Path $script:ChangeBackupKey -Name $script:ChangeBackupValueName -ErrorAction SilentlyContinue).$($script:ChangeBackupValueName)
+}
+
+function Write-ChangeBackupStore {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Json)
+    if (-not (Test-Path $script:ChangeBackupKey)) { New-Item -Path $script:ChangeBackupKey -Force | Out-Null }
+    Set-ItemProperty -Path $script:ChangeBackupKey -Name $script:ChangeBackupValueName -Value $Json -Type String -ErrorAction Stop
+}
+
+function Get-ChangeBackup {
+    $json = Read-ChangeBackupStore
+    if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+    try {
+        $parsed = $json | ConvertFrom-Json -ErrorAction Stop
+        return @($parsed | ForEach-Object { $_ })
+    } catch {
+        Log "Could not read the change backup: $_"
+        return @()
+    }
+}
+
+function Save-ChangeBackup {
+    param([object[]]$Entries = @())
+    Write-ChangeBackupStore -Json (ConvertTo-Json -InputObject @($Entries) -Depth 5 -Compress)
+}
+
+function Get-ChangeBackupKey {
+    param([Parameter(Mandatory)]$Entry)
+    "$($Entry.Kind)|$($Entry.Path)|$($Entry.Name)".ToLowerInvariant()
+}
+
+function Add-ChangeBackupEntry {
+    param([Parameter(Mandatory)][hashtable]$Entry)
+    $entries = @(Get-ChangeBackup)
+    $key     = Get-ChangeBackupKey $Entry
+    if ($entries | Where-Object { (Get-ChangeBackupKey $_) -eq $key }) { return }
+
+    $Entry.RecordedAt = (Get-Date).ToString('s')
+    try {
+        Save-ChangeBackup -Entries ($entries + [PSCustomObject]$Entry)
+    } catch {
+        Log "Could not record original value of $($Entry.Kind) '$($Entry.Path)\$($Entry.Name)': $_"
+    }
+}
+
+# Reads a registry value's current state without changing anything. Split out so
+# tests can mock it, since the .NET registry methods can't be mocked directly.
+function Get-RegistryValueState {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
+    $state = @{ KeyExisted = $false; ValueExisted = $false; Value = $null; ValueKind = $null }
+    if (-not (Test-Path $Path)) { return $state }
+    $state.KeyExisted = $true
+
+    $item = Get-Item -Path $Path -ErrorAction SilentlyContinue
+    if ($item -and ($item.GetValueNames() -contains $Name)) {
+        $state.ValueExisted = $true
+        $state.Value        = $item.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
+        $state.ValueKind    = $item.GetValueKind($Name).ToString()
+    }
+    return $state
+}
+
+function Set-TrackedRegistryValue {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)]$Value,
+        [string]$Type = 'DWord'
+    )
+    $state = Get-RegistryValueState -Path $Path -Name $Name
+    Add-ChangeBackupEntry @{
+        Kind         = 'Registry'
+        Path         = $Path
+        Name         = $Name
+        KeyExisted   = $state.KeyExisted
+        ValueExisted = $state.ValueExisted
+        Value        = $state.Value
+        ValueKind    = $state.ValueKind
+    }
+    if ($PSCmdlet.ShouldProcess("$Path\$Name", "Set to $Value")) {
+        if (-not $state.KeyExisted) { New-Item -Path $Path -Force | Out-Null }
+        Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type
+    }
+}
+
+function Set-TrackedServiceStartup {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$StartupType,
+        [switch]$Stop
+    )
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if ($svc) {
+        Add-ChangeBackupEntry @{
+            Kind       = 'Service'
+            Path       = ''
+            Name       = $Name
+            StartType  = "$($svc.StartType)"
+            WasRunning = ("$($svc.Status)" -eq 'Running')
+        }
+    }
+    if ($PSCmdlet.ShouldProcess($Name, "Set startup type to $StartupType")) {
+        if ($Stop) { Stop-Service $Name -ErrorAction SilentlyContinue }
+        Set-Service $Name -StartupType $StartupType -ErrorAction SilentlyContinue
+    }
+}
+
+function Disable-TrackedScheduledTask {
+    param([Parameter(Mandatory)][string]$TaskPath, [Parameter(Mandatory)][string]$TaskName)
+    $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        Add-ChangeBackupEntry @{
+            Kind       = 'ScheduledTask'
+            Path       = $TaskPath
+            Name       = $TaskName
+            WasEnabled = ("$($task.State)" -ne 'Disabled')
+        }
+    }
+    Disable-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+}
+
+function Set-TrackedMpPreference {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][ValidateSet('EnableNetworkProtection', 'EnableControlledFolderAccess')][string]$Setting,
+        [Parameter(Mandatory)][string]$Value
+    )
+    try {
+        $current = (Get-MpPreference -ErrorAction Stop).$Setting
+    } catch {
+        $current = $null
+    }
+    if ($null -ne $current) {
+        Add-ChangeBackupEntry @{ Kind = 'MpPreference'; Path = ''; Name = $Setting; Value = [int]$current }
+    }
+    if ($PSCmdlet.ShouldProcess($Setting, "Set to $Value")) {
+        $params = @{ $Setting = $Value; ErrorAction = 'SilentlyContinue' }
+        Set-MpPreference @params
+    }
+}
+
+function Restore-ChangeBackupEntry {
+    param([Parameter(Mandatory)]$Entry)
+    switch ($Entry.Kind) {
+        'Registry' {
+            if ($Entry.ValueExisted) {
+                $value = switch ($Entry.ValueKind) {
+                    'Binary'      { [byte[]]@($Entry.Value) }
+                    'MultiString' { [string[]]@($Entry.Value) }
+                    default       { $Entry.Value }
+                }
+                if (-not (Test-Path $Entry.Path)) { New-Item -Path $Entry.Path -Force | Out-Null }
+                Set-ItemProperty -Path $Entry.Path -Name $Entry.Name -Value $value -Type $Entry.ValueKind -ErrorAction Stop
+            } elseif (Test-Path $Entry.Path) {
+                Remove-ItemProperty -Path $Entry.Path -Name $Entry.Name -ErrorAction SilentlyContinue
+                if (-not $Entry.KeyExisted) {
+                    # Only remove a key the toolkit created, and only once nothing else lives in it.
+                    $key = Get-Item -Path $Entry.Path -ErrorAction SilentlyContinue
+                    if ($key -and $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {
+                        Remove-Item -Path $Entry.Path -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+        'Service' {
+            if ($Entry.StartType) {
+                Set-Service $Entry.Name -StartupType $Entry.StartType -ErrorAction Stop
+                if ($Entry.WasRunning) { Start-Service $Entry.Name -ErrorAction SilentlyContinue }
+            }
+        }
+        'ScheduledTask' {
+            if ($Entry.WasEnabled) {
+                Enable-ScheduledTask -TaskPath $Entry.Path -TaskName $Entry.Name -ErrorAction Stop | Out-Null
+            }
+        }
+        'MpPreference' {
+            $params = @{ $Entry.Name = [int]$Entry.Value; ErrorAction = 'Stop' }
+            Set-MpPreference @params
+        }
+        'OptionalFeature' {
+            if ($Entry.WasEnabled) {
+                Enable-WindowsOptionalFeature -Online -FeatureName $Entry.Name -NoRestart -ErrorAction Stop | Out-Null
+            }
+        }
+        default { throw "Unknown change type '$($Entry.Kind)'" }
+    }
+}
+
+function Get-LatestRestorePointSequence {
+    try {
+        $points = @(Get-ComputerRestorePoint -ErrorAction Stop)
+    } catch {
+        return $null
+    }
+    if ($points.Count -eq 0) { return $null }
+    return ($points | Measure-Object -Property SequenceNumber -Maximum).Maximum
+}
+
 function New-RestorePoint {
     [CmdletBinding(SupportsShouldProcess)]
     param()
+    if (-not $PSCmdlet.ShouldProcess("System", "Create restore point")) { return $false }
+
+    # Windows silently skips a new restore point (with only a warning, not an error)
+    # when one was made in the last 24 hours. Lift that limit just for this call,
+    # then put the setting back the way it was.
+    $freqKey  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+    $freqName = 'SystemRestorePointCreationFrequency'
+    $origFreq = (Get-ItemProperty -Path $freqKey -Name $freqName -ErrorAction SilentlyContinue).$freqName
+    $before   = Get-LatestRestorePointSequence
+
     try {
-        if ($PSCmdlet.ShouldProcess("System", "Create restore point")) {
-            Checkpoint-Computer -Description "Pre-PrivacyToolkit" -RestorePointType "MODIFY_SETTINGS"
-        }
-        Log "Restore point created."
-        return $true
+        Set-ItemProperty -Path $freqKey -Name $freqName -Value 0 -Type DWord -ErrorAction SilentlyContinue
+        Checkpoint-Computer -Description "Pre-PrivacyToolkit" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
     } catch {
         Log "Failed to create restore point: $_"
         return $false
+    } finally {
+        if ($null -eq $origFreq) {
+            Remove-ItemProperty -Path $freqKey -Name $freqName -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -Path $freqKey -Name $freqName -Value $origFreq -Type DWord -ErrorAction SilentlyContinue
+        }
     }
+
+    # Don't take Checkpoint-Computer's word for it: confirm a new point exists.
+    $after = Get-LatestRestorePointSequence
+    if ($null -eq $after -or ($null -ne $before -and $after -le $before)) {
+        Log "Failed to create restore point: Windows did not record a new one (System Protection may be turned off for the system drive)."
+        return $false
+    }
+
+    Log "Restore point created."
+    return $true
 }
 
 # --- Privacy: Tracking & Data Collection ---
@@ -29,13 +271,11 @@ function Disable-Telemetry {
         'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\DataCollection'
     )
     foreach ($key in $keys) {
-        if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
-        Set-ItemProperty -Path $key -Name "AllowTelemetry" -Value 0 -Type DWord
+        Set-TrackedRegistryValue -Path $key -Name "AllowTelemetry" -Value 0
     }
 
     foreach ($svc in @("DiagTrack", "dmwappushservice")) {
-        Stop-Service $svc -ErrorAction SilentlyContinue
-        Set-Service  $svc -StartupType Disabled -ErrorAction SilentlyContinue
+        Set-TrackedServiceStartup -Name $svc -StartupType Disabled -Stop
     }
 
     $tasks = @(
@@ -47,135 +287,130 @@ function Disable-Telemetry {
         @{ Path = "\Microsoft\Windows\DiskDiagnostic\";                            Name = "Microsoft-Windows-DiskDiagnosticDataCollector" }
     )
     foreach ($t in $tasks) {
-        Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null
+        Disable-TrackedScheduledTask -TaskPath $t.Path -TaskName $t.Name
     }
 
     Log "Telemetry disabled (registry, services, scheduled tasks)."
 }
 
 function Disable-Advertising {
-    reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" /v Enabled /t REG_DWORD /d 0 /f | Out-Null
+    Set-TrackedRegistryValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' -Name 'Enabled' -Value 0
     Log "Advertising ID disabled."
 }
 
 function Disable-Location {
-    reg add "HKLM\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration" /v Status /t REG_DWORD /d 0 /f | Out-Null
+    Set-TrackedRegistryValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration' -Name 'Status' -Value 0
     Log "Location Services disabled."
 }
 
 function Disable-ActivityHistory {
-    reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v PublishUserActivities /t REG_DWORD /d 0 /f | Out-Null
-    reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v UploadUserActivities  /t REG_DWORD /d 0 /f | Out-Null
+    $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+    Set-TrackedRegistryValue -Path $key -Name 'PublishUserActivities' -Value 0
+    Set-TrackedRegistryValue -Path $key -Name 'UploadUserActivities'  -Value 0
     Log "Activity History disabled."
 }
 
 function Disable-Recall {
     foreach ($hive in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI',
                          'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI')) {
-        if (-not (Test-Path $hive)) { New-Item -Path $hive -Force | Out-Null }
-        Set-ItemProperty -Path $hive -Name 'DisableAIDataAnalysis' -Value 1 -Type DWord
+        Set-TrackedRegistryValue -Path $hive -Name 'DisableAIDataAnalysis' -Value 1
     }
     Log "Windows Recall disabled."
 }
 
 function Disable-WindowsCopilot {
-    $key = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot'
-    if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
-    Set-ItemProperty -Path $key -Name 'TurnOffWindowsCopilot' -Value 1 -Type DWord
+    Set-TrackedRegistryValue -Path 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1
     Log "Windows Copilot disabled."
 }
 
 function Disable-CortanaAndBingSearch {
     $searchPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'
-    if (-not (Test-Path $searchPolicy)) { New-Item -Path $searchPolicy -Force | Out-Null }
-    Set-ItemProperty -Path $searchPolicy -Name 'AllowCortana'          -Value 0 -Type DWord
-    Set-ItemProperty -Path $searchPolicy -Name 'AllowCortanaAboveLock' -Value 0 -Type DWord
-    Set-ItemProperty -Path $searchPolicy -Name 'DisableWebSearch'       -Value 1 -Type DWord
+    Set-TrackedRegistryValue -Path $searchPolicy -Name 'AllowCortana'          -Value 0
+    Set-TrackedRegistryValue -Path $searchPolicy -Name 'AllowCortanaAboveLock' -Value 0
+    Set-TrackedRegistryValue -Path $searchPolicy -Name 'DisableWebSearch'      -Value 1
 
     $userSearch = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search'
-    if (-not (Test-Path $userSearch)) { New-Item -Path $userSearch -Force | Out-Null }
-    Set-ItemProperty -Path $userSearch -Name 'BingSearchEnabled' -Value 0 -Type DWord
-    Set-ItemProperty -Path $userSearch -Name 'CortanaConsent'    -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path $userSearch -Name 'BingSearchEnabled' -Value 0
+    Set-TrackedRegistryValue -Path $userSearch -Name 'CortanaConsent'    -Value 0
     Log "Cortana and Bing Search disabled."
 }
 
 # --- Privacy: Suggested Content & Ads ---
 function Disable-SuggestedContent {
     $cdm = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
-    if (-not (Test-Path $cdm)) { New-Item -Path $cdm -Force | Out-Null }
-    Set-ItemProperty -Path $cdm -Name 'SilentInstalledAppsEnabled'      -Value 0 -Type DWord
-    Set-ItemProperty -Path $cdm -Name 'SubscribedContent-338388Enabled' -Value 0 -Type DWord
-    Set-ItemProperty -Path $cdm -Name 'SystemPaneSuggestionsEnabled'    -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path $cdm -Name 'SilentInstalledAppsEnabled'      -Value 0
+    Set-TrackedRegistryValue -Path $cdm -Name 'SubscribedContent-338388Enabled' -Value 0
+    Set-TrackedRegistryValue -Path $cdm -Name 'SystemPaneSuggestionsEnabled'    -Value 0
     Log "Suggested apps and Start Menu promotions disabled."
 }
 
 function Disable-LockScreenAd {
     $cdm = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
-    if (-not (Test-Path $cdm)) { New-Item -Path $cdm -Force | Out-Null }
-    Set-ItemProperty -Path $cdm -Name 'RotatingLockScreenEnabled'        -Value 0 -Type DWord
-    Set-ItemProperty -Path $cdm -Name 'RotatingLockScreenOverlayEnabled' -Value 0 -Type DWord
-    Set-ItemProperty -Path $cdm -Name 'SubscribedContent-338387Enabled'  -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path $cdm -Name 'RotatingLockScreenEnabled'        -Value 0
+    Set-TrackedRegistryValue -Path $cdm -Name 'RotatingLockScreenOverlayEnabled' -Value 0
+    Set-TrackedRegistryValue -Path $cdm -Name 'SubscribedContent-338387Enabled'  -Value 0
     Log "Lock screen Spotlight and ads disabled."
 }
 
 function Disable-TailoredExperience {
-    $privKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy'
-    if (-not (Test-Path $privKey)) { New-Item -Path $privKey -Force | Out-Null }
-    Set-ItemProperty -Path $privKey -Name 'TailoredExperiencesWithDiagnosticDataEnabled' -Value 0 -Type DWord
-
-    $siuf = 'HKCU:\SOFTWARE\Microsoft\Siuf\Rules'
-    if (-not (Test-Path $siuf)) { New-Item -Path $siuf -Force | Out-Null }
-    Set-ItemProperty -Path $siuf -Name 'NumberOfSIUFInPeriod' -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy' -Name 'TailoredExperiencesWithDiagnosticDataEnabled' -Value 0
+    Set-TrackedRegistryValue -Path 'HKCU:\SOFTWARE\Microsoft\Siuf\Rules' -Name 'NumberOfSIUFInPeriod' -Value 0
 
     $cdm = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
     if (Test-Path $cdm) {
-        Set-ItemProperty -Path $cdm -Name 'SubscribedContent-338389Enabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+        Set-TrackedRegistryValue -Path $cdm -Name 'SubscribedContent-338389Enabled' -Value 0 -ErrorAction SilentlyContinue
     }
     Log "Tailored experiences and feedback prompts disabled."
 }
 
 # --- Microsoft Services ---
 function Disable-OneDrive {
-    reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive" /v DisableFileSync /t REG_DWORD /d 1 /f | Out-Null
+    Set-TrackedRegistryValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive' -Name 'DisableFileSync' -Value 1
     Stop-Process -Name "OneDrive" -ErrorAction SilentlyContinue
     Log "OneDrive disabled."
 }
 
 function Disable-BackgroundApp {
-    reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications" /v GlobalUserDisabled /t REG_DWORD /d 1 /f | Out-Null
+    Set-TrackedRegistryValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Name 'GlobalUserDisabled' -Value 1
     Log "Background apps disabled."
 }
 
 function Disable-EdgeSync {
     $edgePath = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
-    if (-not (Test-Path $edgePath)) { New-Item $edgePath -Force | Out-Null }
-    Set-ItemProperty -Path $edgePath -Name "SyncDisabled"            -Value 1 -Type DWord
-    Set-ItemProperty -Path $edgePath -Name "MetricsReportingEnabled" -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path $edgePath -Name "SyncDisabled"            -Value 1
+    Set-TrackedRegistryValue -Path $edgePath -Name "MetricsReportingEnabled" -Value 0
     Log "Edge sync and telemetry disabled."
 }
 
 function Disable-DeliveryOptimizationP2P {
-    $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
-    if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
-    Set-ItemProperty -Path $key -Name 'DODownloadMode' -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name 'DODownloadMode' -Value 0
     Log "Delivery Optimization peer-to-peer sharing disabled (HTTP only)."
 }
 
 # --- Security Hardening ---
 function Disable-Smb1Protocol {
+    $feature = Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction SilentlyContinue
+    if ($feature) {
+        Add-ChangeBackupEntry @{
+            Kind       = 'OptionalFeature'
+            Path       = ''
+            Name       = 'SMB1Protocol'
+            WasEnabled = ("$($feature.State)" -eq 'Enabled')
+        }
+    }
     Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart -ErrorAction SilentlyContinue | Out-Null
-    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' `
-        -Name 'SMB1' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+    Set-TrackedRegistryValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' `
+        -Name 'SMB1' -Value 0 -ErrorAction SilentlyContinue
     Log "SMBv1 disabled."
 }
 
 function Enable-NetworkProtection {
-    Set-MpPreference -EnableNetworkProtection Enabled -ErrorAction SilentlyContinue
+    Set-TrackedMpPreference -Setting EnableNetworkProtection -Value Enabled
     Log "Network Protection enabled."
 }
 
 function Enable-ControlledFolderAccess {
-    Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction SilentlyContinue
+    Set-TrackedMpPreference -Setting EnableControlledFolderAccess -Value Enabled
     Log "Controlled Folder Access (ransomware protection) enabled."
 }
 
@@ -184,17 +419,16 @@ function Set-UacMax {
     param()
     $uacKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
     if ($PSCmdlet.ShouldProcess($uacKey, "Set UAC to maximum level")) {
-        Set-ItemProperty -Path $uacKey -Name 'ConsentPromptBehaviorAdmin' -Value 2 -Type DWord
-        Set-ItemProperty -Path $uacKey -Name 'PromptOnSecureDesktop'      -Value 1 -Type DWord
+        Set-TrackedRegistryValue -Path $uacKey -Name 'ConsentPromptBehaviorAdmin' -Value 2
+        Set-TrackedRegistryValue -Path $uacKey -Name 'PromptOnSecureDesktop'      -Value 1
     }
     Log "UAC set to maximum (credential prompt on secure desktop)."
 }
 
 function Disable-AutoRun {
     $explorerKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
-    if (-not (Test-Path $explorerKey)) { New-Item -Path $explorerKey -Force | Out-Null }
-    Set-ItemProperty -Path $explorerKey -Name 'NoDriveTypeAutoRun' -Value 255 -Type DWord
-    Set-ItemProperty -Path $explorerKey -Name 'NoAutorun'           -Value 1   -Type DWord
+    Set-TrackedRegistryValue -Path $explorerKey -Name 'NoDriveTypeAutoRun' -Value 255
+    Set-TrackedRegistryValue -Path $explorerKey -Name 'NoAutorun'          -Value 1
     Log "AutoRun disabled for all drive types."
 }
 
@@ -279,30 +513,48 @@ function Remove-BloatApp {
 }
 
 function Disable-GameBarOverlay {
-    $gameDvrKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR'
-    if (-not (Test-Path $gameDvrKey)) { New-Item -Path $gameDvrKey -Force | Out-Null }
-    Set-ItemProperty -Path $gameDvrKey -Name 'AppCaptureEnabled' -Value 0 -Type DWord
-
-    $gameConfigKey = 'HKCU:\System\GameConfigStore'
-    if (-not (Test-Path $gameConfigKey)) { New-Item -Path $gameConfigKey -Force | Out-Null }
-    Set-ItemProperty -Path $gameConfigKey -Name 'GameDVR_Enabled' -Value 0 -Type DWord
-
-    $gameBarKey = 'HKCU:\SOFTWARE\Microsoft\GameBar'
-    if (-not (Test-Path $gameBarKey)) { New-Item -Path $gameBarKey -Force | Out-Null }
-    Set-ItemProperty -Path $gameBarKey -Name 'UseNexusForGameBarEnabled' -Value 0 -Type DWord
-
-    $policyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR'
-    if (-not (Test-Path $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
-    Set-ItemProperty -Path $policyKey -Name 'AllowGameDVR' -Value 0 -Type DWord
+    Set-TrackedRegistryValue -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR' -Name 'AppCaptureEnabled' -Value 0
+    Set-TrackedRegistryValue -Path 'HKCU:\System\GameConfigStore' -Name 'GameDVR_Enabled' -Value 0
+    Set-TrackedRegistryValue -Path 'HKCU:\SOFTWARE\Microsoft\GameBar' -Name 'UseNexusForGameBarEnabled' -Value 0
+    Set-TrackedRegistryValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR' -Name 'AllowGameDVR' -Value 0
 
     Log "Game Bar / Game DVR overlay hooks disabled (prevents 'ms-gamingoverlay' link errors after Xbox Game Bar removal)."
 }
 
+# Puts back every recorded original value, newest change first. Items that fail
+# stay in the record so the user can try again; everything restored is cleared.
+# Removed apps are not covered: they can be reinstalled from the Microsoft Store.
 function Restore-Default {
-    Remove-Item "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Recurse -ErrorAction SilentlyContinue
-    Remove-Item "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"       -Recurse -ErrorAction SilentlyContinue
-    Remove-Item "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"         -Recurse -ErrorAction SilentlyContinue
-    Log "Restored defaults."
+    $entries  = @(Get-ChangeBackup)
+    $failed   = [System.Collections.Generic.List[object]]::new()
+    $restored = 0
+
+    for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+        $entry = $entries[$i]
+        try {
+            Restore-ChangeBackupEntry -Entry $entry
+            $restored++
+            Log "Restored $($entry.Kind): $($entry.Path)$(if ($entry.Path) { '\' })$($entry.Name)"
+        } catch {
+            $failed.Insert(0, $entry)
+            Log "Could not restore $($entry.Kind) $($entry.Path)$(if ($entry.Path) { '\' })$($entry.Name): $_"
+        }
+    }
+
+    if ($entries.Count -gt 0) {
+        try {
+            Save-ChangeBackup -Entries $failed.ToArray()
+        } catch {
+            Log "Could not update the change backup after restoring: $_"
+        }
+    }
+
+    Log "Restore Defaults: $restored of $($entries.Count) recorded changes restored, $($failed.Count) failed."
+    [PSCustomObject]@{
+        Total    = $entries.Count
+        Restored = $restored
+        Failed   = $failed.Count
+    }
 }
 
 # =============================================================================

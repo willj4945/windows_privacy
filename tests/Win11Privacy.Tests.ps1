@@ -31,7 +31,16 @@ BeforeEach {
     Mock Checkpoint-Computer          {}
     Mock Get-AppxPackage              { @() }
     Mock Remove-AppxPackage           {}
-    Mock reg                          {}
+    Mock Remove-ItemProperty          {}
+    Mock Get-Item                     {}
+    Mock Get-ScheduledTask            {}
+    Mock Get-WindowsOptionalFeature   {}
+    Mock Get-ComputerRestorePoint     {}
+
+    # Keep the change backup in memory instead of the real HKLM key.
+    $script:BackupStore = $null
+    Mock Read-ChangeBackupStore       { $script:BackupStore }
+    Mock Write-ChangeBackupStore      { $script:BackupStore = $Json }
     Mock Get-ItemProperty             {}
     Mock Get-Service                  {}
     Mock Get-MpPreference             {}
@@ -39,13 +48,30 @@ BeforeEach {
 
 # ---------------------------------------------------------------------------
 Describe 'New-RestorePoint' {
-    Context 'when Checkpoint-Computer succeeds' {
+    BeforeEach {
+        # Each call to Get-ComputerRestorePoint returns the next list in the queue,
+        # so a test can describe "before" and "after" creating the restore point.
+        $script:RestorePointQueue = [System.Collections.Generic.Queue[object]]::new()
+        $script:RestorePointQueue.Enqueue(@([PSCustomObject]@{ SequenceNumber = 5 }))
+        $script:RestorePointQueue.Enqueue(@([PSCustomObject]@{ SequenceNumber = 5 }, [PSCustomObject]@{ SequenceNumber = 6 }))
+        Mock Get-ComputerRestorePoint {
+            if ($script:RestorePointQueue.Count -gt 0) { $script:RestorePointQueue.Dequeue() }
+        }
+    }
+
+    Context 'when Windows records a new restore point' {
         It 'returns $true' {
             New-RestorePoint | Should -Be $true
         }
         It 'calls Checkpoint-Computer once' {
             New-RestorePoint
             Should -Invoke Checkpoint-Computer -Times 1
+        }
+        It 'returns $true for the first restore point on the machine' {
+            $script:RestorePointQueue.Clear()
+            $script:RestorePointQueue.Enqueue(@())
+            $script:RestorePointQueue.Enqueue(@([PSCustomObject]@{ SequenceNumber = 1 }))
+            New-RestorePoint | Should -Be $true
         }
     }
 
@@ -58,6 +84,45 @@ Describe 'New-RestorePoint' {
         It 'logs the failure' {
             New-RestorePoint
             Should -Invoke Log -ParameterFilter { $msg -like 'Failed to create restore point*' }
+        }
+    }
+
+    Context 'when Checkpoint-Computer returns but no new restore point appears' {
+        BeforeEach {
+            $script:RestorePointQueue.Clear()
+            $script:RestorePointQueue.Enqueue(@([PSCustomObject]@{ SequenceNumber = 5 }))
+            $script:RestorePointQueue.Enqueue(@([PSCustomObject]@{ SequenceNumber = 5 }))
+        }
+
+        It 'returns $false instead of reporting success' {
+            New-RestorePoint | Should -Be $false
+        }
+        It 'logs that Windows did not record one' {
+            New-RestorePoint
+            Should -Invoke Log -ParameterFilter { $msg -like 'Failed to create restore point: Windows did not record*' }
+        }
+    }
+
+    Context '24-hour restore point limit' {
+        It 'lifts the limit while creating the restore point' {
+            New-RestorePoint
+            Should -Invoke Set-ItemProperty -ParameterFilter {
+                $Name -eq 'SystemRestorePointCreationFrequency' -and $Value -eq 0
+            }
+        }
+        It 'removes the override afterwards when there was no setting before' {
+            New-RestorePoint
+            Should -Invoke Remove-ItemProperty -ParameterFilter { $Name -eq 'SystemRestorePointCreationFrequency' }
+        }
+        It 'puts the original value back afterwards when one was set' {
+            Mock Get-ItemProperty { [PSCustomObject]@{ SystemRestorePointCreationFrequency = 1440 } } -ParameterFilter {
+                $Name -eq 'SystemRestorePointCreationFrequency'
+            }
+            New-RestorePoint
+            Should -Invoke Set-ItemProperty -ParameterFilter {
+                $Name -eq 'SystemRestorePointCreationFrequency' -and $Value -eq 1440
+            }
+            Should -Invoke Remove-ItemProperty -Times 0 -ParameterFilter { $Name -eq 'SystemRestorePointCreationFrequency' }
         }
     }
 }
@@ -475,23 +540,225 @@ Describe 'Get-AppsToRemove' {
 }
 
 # ---------------------------------------------------------------------------
+Describe 'Change tracking' {
+    Context 'Set-TrackedRegistryValue' {
+        It 'records the original value before changing it' {
+            Mock Get-RegistryValueState { @{ KeyExisted = $true; ValueExisted = $true; Value = 1; ValueKind = 'DWord' } }
+            Set-TrackedRegistryValue -Path 'HKCU:\Test' -Name 'Enabled' -Value 0
+            $backup = @(Get-ChangeBackup)
+            $backup.Count           | Should -Be 1
+            $backup[0].Kind         | Should -Be 'Registry'
+            $backup[0].ValueExisted | Should -Be $true
+            $backup[0].Value        | Should -Be 1
+            $backup[0].ValueKind    | Should -Be 'DWord'
+        }
+        It 'sets the new value' {
+            Set-TrackedRegistryValue -Path 'HKCU:\Test' -Name 'Enabled' -Value 0
+            Should -Invoke Set-ItemProperty -ParameterFilter { $Path -eq 'HKCU:\Test' -and $Name -eq 'Enabled' -and $Value -eq 0 }
+        }
+        It 'keeps only the first original value when the same setting is applied again' {
+            Mock Get-RegistryValueState { @{ KeyExisted = $true; ValueExisted = $true; Value = 1; ValueKind = 'DWord' } }
+            Set-TrackedRegistryValue -Path 'HKCU:\Test' -Name 'Enabled' -Value 0
+            Mock Get-RegistryValueState { @{ KeyExisted = $true; ValueExisted = $true; Value = 0; ValueKind = 'DWord' } }
+            Set-TrackedRegistryValue -Path 'HKCU:\Test' -Name 'Enabled' -Value 0
+            $backup = @(Get-ChangeBackup)
+            $backup.Count    | Should -Be 1
+            $backup[0].Value | Should -Be 1
+        }
+        It 'records that the key did not exist and creates it' {
+            Set-TrackedRegistryValue -Path 'HKCU:\Test' -Name 'Enabled' -Value 0
+            (Get-ChangeBackup)[0].KeyExisted | Should -Be $false
+            Should -Invoke New-Item -ParameterFilter { $Path -eq 'HKCU:\Test' }
+        }
+    }
+
+    Context 'Set-TrackedServiceStartup' {
+        It 'records the start type and whether the service was running' {
+            Mock Get-Service { [PSCustomObject]@{ Name = 'DiagTrack'; StartType = 'Automatic'; Status = 'Running' } }
+            Set-TrackedServiceStartup -Name 'DiagTrack' -StartupType Disabled -Stop
+            $entry = (Get-ChangeBackup)[0]
+            $entry.Kind       | Should -Be 'Service'
+            $entry.StartType  | Should -Be 'Automatic'
+            $entry.WasRunning | Should -Be $true
+        }
+    }
+
+    Context 'Disable-TrackedScheduledTask' {
+        It 'records whether the task was enabled' {
+            Mock Get-ScheduledTask { [PSCustomObject]@{ State = 'Ready' } }
+            Disable-TrackedScheduledTask -TaskPath '\Microsoft\Windows\Autochk\' -TaskName 'Proxy'
+            $entry = (Get-ChangeBackup)[0]
+            $entry.Kind       | Should -Be 'ScheduledTask'
+            $entry.WasEnabled | Should -Be $true
+        }
+    }
+
+    Context 'Set-TrackedMpPreference' {
+        It 'records the current Defender value' {
+            Mock Get-MpPreference { [PSCustomObject]@{ EnableControlledFolderAccess = 0 } }
+            Set-TrackedMpPreference -Setting EnableControlledFolderAccess -Value Enabled
+            $entry = (Get-ChangeBackup)[0]
+            $entry.Kind  | Should -Be 'MpPreference'
+            $entry.Value | Should -Be 0
+        }
+    }
+
+    Context 'Disable-Smb1Protocol' {
+        It 'records whether the SMB1 feature was enabled' {
+            Mock Get-WindowsOptionalFeature { [PSCustomObject]@{ State = 'Disabled' } }
+            Disable-Smb1Protocol
+            $entry = @(Get-ChangeBackup) | Where-Object Kind -eq 'OptionalFeature'
+            $entry.Name       | Should -Be 'SMB1Protocol'
+            $entry.WasEnabled | Should -Be $false
+        }
+    }
+
+    Context 'Disable-Telemetry' {
+        It 'records registry values, services and scheduled tasks' {
+            Mock Get-Service { [PSCustomObject]@{ StartType = 'Automatic'; Status = 'Running' } }
+            Mock Get-ScheduledTask { [PSCustomObject]@{ State = 'Ready' } }
+            Disable-Telemetry
+            $backup = @(Get-ChangeBackup)
+            @($backup | Where-Object Kind -eq 'Registry').Count      | Should -Be 3
+            @($backup | Where-Object Kind -eq 'Service').Count       | Should -Be 2
+            @($backup | Where-Object Kind -eq 'ScheduledTask').Count | Should -Be 6
+        }
+    }
+
+    Context 'when the backup store is unreadable' {
+        It 'treats it as empty instead of failing' {
+            $script:BackupStore = '{not json'
+            @(Get-ChangeBackup).Count | Should -Be 0
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
 Describe 'Restore-Default' {
-    It 'removes the DataCollection policy key' {
-        Restore-Default
-        Should -Invoke Remove-Item -ParameterFilter {
-            $Path -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+    Context 'with nothing recorded' {
+        It 'reports zero changes and touches nothing' {
+            $result = Restore-Default
+            $result.Total | Should -Be 0
+            Should -Invoke Set-ItemProperty    -Times 0
+            Should -Invoke Remove-ItemProperty -Times 0
+            Should -Invoke Remove-Item         -Times 0
         }
     }
-    It 'removes the OneDrive policy key' {
-        Restore-Default
-        Should -Invoke Remove-Item -ParameterFilter {
-            $Path -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive'
+
+    Context 'registry values' {
+        It 'puts back a value that existed before, with its original type' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{
+                Kind = 'Registry'; Path = 'HKCU:\Test'; Name = 'Enabled'
+                KeyExisted = $true; ValueExisted = $true; Value = 1; ValueKind = 'DWord'
+            })
+            Mock Test-Path { $true }
+            Restore-Default
+            Should -Invoke Set-ItemProperty -ParameterFilter {
+                $Path -eq 'HKCU:\Test' -and $Name -eq 'Enabled' -and $Value -eq 1 -and $Type -eq 'DWord'
+            }
+        }
+        It 'deletes a value the toolkit added, but keeps a key that has other values' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{
+                Kind = 'Registry'; Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'PublishUserActivities'
+                KeyExisted = $false; ValueExisted = $false; Value = $null; ValueKind = $null
+            })
+            Mock Test-Path { $true }
+            Mock Get-Item { [PSCustomObject]@{ ValueCount = 2; SubKeyCount = 0 } }
+            Restore-Default
+            Should -Invoke Remove-ItemProperty -ParameterFilter { $Name -eq 'PublishUserActivities' }
+            Should -Invoke Remove-Item -Times 0
+        }
+        It 'removes a key the toolkit created once it is empty' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{
+                Kind = 'Registry'; Path = 'HKCU:\Test'; Name = 'Enabled'
+                KeyExisted = $false; ValueExisted = $false; Value = $null; ValueKind = $null
+            })
+            Mock Test-Path { $true }
+            Mock Get-Item { [PSCustomObject]@{ ValueCount = 0; SubKeyCount = 0 } }
+            Restore-Default
+            Should -Invoke Remove-Item -ParameterFilter { $Path -eq 'HKCU:\Test' }
+        }
+        It 'never removes a key that existed before the toolkit ran' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{
+                Kind = 'Registry'; Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'AllowTelemetry'
+                KeyExisted = $true; ValueExisted = $false; Value = $null; ValueKind = $null
+            })
+            Mock Test-Path { $true }
+            Mock Get-Item { [PSCustomObject]@{ ValueCount = 0; SubKeyCount = 0 } }
+            Restore-Default
+            Should -Invoke Remove-ItemProperty -ParameterFilter { $Name -eq 'AllowTelemetry' }
+            Should -Invoke Remove-Item -Times 0
         }
     }
-    It 'removes the System policy key' {
-        Restore-Default
-        Should -Invoke Remove-Item -ParameterFilter {
-            $Path -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+
+    Context 'services, tasks, Defender and features' {
+        It 'restores the service start type and restarts it if it was running' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{ Kind = 'Service'; Path = ''; Name = 'DiagTrack'; StartType = 'Automatic'; WasRunning = $true })
+            Mock Start-Service {}
+            Restore-Default
+            Should -Invoke Set-Service   -ParameterFilter { $Name -eq 'DiagTrack' -and $StartupType -eq 'Automatic' }
+            Should -Invoke Start-Service -ParameterFilter { $Name -eq 'DiagTrack' }
+        }
+        It 're-enables a scheduled task only if it was enabled before' {
+            Save-ChangeBackup -Entries @(
+                [PSCustomObject]@{ Kind = 'ScheduledTask'; Path = '\A\'; Name = 'WasOn';  WasEnabled = $true },
+                [PSCustomObject]@{ Kind = 'ScheduledTask'; Path = '\A\'; Name = 'WasOff'; WasEnabled = $false }
+            )
+            Mock Enable-ScheduledTask {}
+            Restore-Default
+            Should -Invoke Enable-ScheduledTask -Times 1 -Exactly
+            Should -Invoke Enable-ScheduledTask -ParameterFilter { $TaskName -eq 'WasOn' }
+        }
+        It 'restores the original Defender setting' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{ Kind = 'MpPreference'; Path = ''; Name = 'EnableControlledFolderAccess'; Value = 0 })
+            Restore-Default
+            Should -Invoke Set-MpPreference -ParameterFilter { $EnableControlledFolderAccess -eq 0 }
+        }
+        It 'does not re-enable SMB1 if it was already off before' {
+            Save-ChangeBackup -Entries @([PSCustomObject]@{ Kind = 'OptionalFeature'; Path = ''; Name = 'SMB1Protocol'; WasEnabled = $false })
+            Mock Enable-WindowsOptionalFeature {}
+            Restore-Default
+            Should -Invoke Enable-WindowsOptionalFeature -Times 0
+        }
+    }
+
+    Context 'bookkeeping' {
+        It 'clears restored items and keeps failed ones for another try' {
+            Save-ChangeBackup -Entries @(
+                [PSCustomObject]@{ Kind = 'Service'; Path = ''; Name = 'Fails'; StartType = 'Automatic'; WasRunning = $false },
+                [PSCustomObject]@{ Kind = 'Service'; Path = ''; Name = 'Works'; StartType = 'Manual';    WasRunning = $false }
+            )
+            Mock Set-Service { throw 'Access denied' } -ParameterFilter { $Name -eq 'Fails' }
+            $result = Restore-Default
+            $result.Total    | Should -Be 2
+            $result.Restored | Should -Be 1
+            $result.Failed   | Should -Be 1
+            $left = @(Get-ChangeBackup)
+            $left.Count   | Should -Be 1
+            $left[0].Name | Should -Be 'Fails'
+        }
+        It 'restores the newest change first' {
+            Save-ChangeBackup -Entries @(
+                [PSCustomObject]@{ Kind = 'Service'; Path = ''; Name = 'First';  StartType = 'Manual'; WasRunning = $false },
+                [PSCustomObject]@{ Kind = 'Service'; Path = ''; Name = 'Second'; StartType = 'Manual'; WasRunning = $false }
+            )
+            $script:RestoreOrder = @()
+            Mock Set-Service { $script:RestoreOrder += $Name }
+            Restore-Default
+            $script:RestoreOrder | Should -Be @('Second', 'First')
+        }
+    }
+
+    Context 'round trip' {
+        It 'undoes Disable-Advertising by putting the original value back' {
+            Mock Get-RegistryValueState { @{ KeyExisted = $true; ValueExisted = $true; Value = 1; ValueKind = 'DWord' } }
+            Disable-Advertising
+            Mock Test-Path { $true }
+            Restore-Default
+            Should -Invoke Set-ItemProperty -ParameterFilter {
+                $Path -like '*AdvertisingInfo' -and $Name -eq 'Enabled' -and $Value -eq 1
+            }
+            @(Get-ChangeBackup).Count | Should -Be 0
         }
     }
 }

@@ -457,7 +457,7 @@ $mainXamlTemplate = @'
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0" Text="[!]  Create a restore point before applying changes." Foreground="{StaticResource WarnTextBrush}" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="0" TextWrapping="Wrap" Margin="0,0,10,0" Text="[!]  A restore point is created automatically when you click Apply, and every change is recorded so Restore Defaults can undo it." Foreground="{StaticResource WarnTextBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="btnRestorePoint" Grid.Column="1" Content="Create Restore Point" Padding="10,4"/>
             </Grid>
         </Border>
@@ -708,11 +708,16 @@ function Update-ScanUI {
 $btnRunScan.Add_Click({ Update-ScanUI })
 $window.Add_ContentRendered({ Update-ScanUI })
 
+# Set once a restore point has been made in this session, so Apply doesn't make
+# another one every time it's clicked.
+$script:RestorePointCreated = $false
+
 $btnRestorePoint.Add_Click({
     $btnRestorePoint.IsEnabled = $false
     $lblStatus.Text = "Status: Creating restore point..."
     Invoke-UIRefresh
     if (New-RestorePoint) {
+        $script:RestorePointCreated = $true
         $btnRestorePoint.Content = "[Done]"
         $lblStatus.Text = "Status: Restore point created."
     } else {
@@ -773,6 +778,31 @@ $btnApply.Add_Click({
 
     $btnApply.IsEnabled           = $false
     $btnRestoreDefaults.IsEnabled = $false
+
+    if (-not $script:RestorePointCreated) {
+        $lblStatus.Text = "Status: Creating restore point..."
+        Invoke-UIRefresh
+        if (New-RestorePoint) {
+            $script:RestorePointCreated = $true
+            $btnRestorePoint.Content    = "[Done]"
+            $btnRestorePoint.IsEnabled  = $false
+        } else {
+            $continue = [System.Windows.MessageBox]::Show(
+                "Windows couldn't create a restore point. This usually means System Protection is turned off for drive C:.`n`n" +
+                "Your settings changes are still recorded, so Restore Defaults can undo them. Removed apps can't be brought back that way, but you can reinstall them from the Microsoft Store.`n`n" +
+                "Continue without a restore point?",
+                "No Restore Point",
+                [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Warning)
+            if ($continue -ne [System.Windows.MessageBoxResult]::Yes) {
+                $lblStatus.Text               = "Status: Cancelled. No changes were made."
+                $btnApply.IsEnabled           = $true
+                $btnRestoreDefaults.IsEnabled = $true
+                return
+            }
+        }
+    }
+
     $progressBar.Maximum          = $taskList.Count
     $progressBar.Value            = 0
 
@@ -799,16 +829,46 @@ $btnApply.Add_Click({
 })
 
 $btnRestoreDefaults.Add_Click({
+    $recorded = @(Get-ChangeBackup)
+    if ($recorded.Count -eq 0) {
+        [System.Windows.MessageBox]::Show(
+            "There are no recorded changes to undo.`n`n" +
+            "Older versions of the toolkit didn't record changes. To undo those, use System Restore: search Start for 'Create a restore point', then click System Restore.",
+            "Nothing to Restore",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Information)
+        return
+    }
+
     $confirm = [System.Windows.MessageBox]::Show(
-        "This will revert most registry and service changes.`n`nContinue?",
+        "This puts back the original state of the $($recorded.Count) settings the toolkit changed on this PC. Nothing else is touched.`n`n" +
+        "Removed apps aren't affected. You can reinstall them from the Microsoft Store.`n`nContinue?",
         "Confirm Restore",
         [System.Windows.MessageBoxButton]::YesNo,
         [System.Windows.MessageBoxImage]::Warning)
-    if ($confirm -eq [System.Windows.MessageBoxResult]::Yes) {
-        $lblStatus.Text = "Status: Restoring defaults..."
-        Invoke-UIRefresh
-        Restore-Default
-        $lblStatus.Text = "Status: Defaults restored. Reboot recommended."
+    if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
+
+    $btnApply.IsEnabled           = $false
+    $btnRestoreDefaults.IsEnabled = $false
+    $lblStatus.Text = "Status: Restoring defaults..."
+    Invoke-UIRefresh
+
+    $result = Restore-Default
+
+    $btnApply.IsEnabled           = $true
+    $btnRestoreDefaults.IsEnabled = $true
+    Update-ScanUI
+    $tabCtrl.SelectedIndex = 0
+
+    if ($result.Failed -eq 0) {
+        $lblStatus.Text = "Status: Restored $($result.Restored) settings. Reboot recommended."
+    } else {
+        $lblStatus.Text = "Status: Restored $($result.Restored) of $($result.Total) settings. $($result.Failed) could not be restored."
+        [System.Windows.MessageBox]::Show(
+            "$($result.Failed) of $($result.Total) settings could not be restored. They are still recorded, so you can click Restore Defaults again to retry.`n`nDetails are in the log:`n$LogFile",
+            "Some Settings Not Restored",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Warning)
     }
 })
 

@@ -42,7 +42,7 @@ Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -Force
 
 | File | Purpose |
 | --- | --- |
-| `Win11PrivacyToolkit.ps1` | WinForms GUI — tabs, controls, event handlers. Dot-sources the functions file at startup. |
+| `Win11PrivacyToolkit.ps1` | WPF GUI — tabs, controls, event handlers. Dot-sources the functions file at startup. |
 | `Win11PrivacyFunctions.ps1` | All backend logic — registry/service/feature changes, scanning, bloatware removal. No GUI code lives here. |
 | `tests\Win11Privacy.Tests.ps1` | Pester unit tests for the functions file |
 | `.github\workflows\psscriptanalyzer.yml` | CI: lint (PSScriptAnalyzer) + test (Pester) on every push/PR to `main` |
@@ -55,7 +55,7 @@ Keep this separation: GUI code (`Win11PrivacyToolkit.ps1`) should only wire up c
 
 - **Naming:** PowerShell `Verb-Noun` for functions (e.g. `Disable-Telemetry`, `Enable-NetworkProtection`), matching the existing approved-verb style throughout `Win11PrivacyFunctions.ps1`.
 - **Logging:** Any function that changes system state should call `Log "..."` at the end describing what happened, so it shows up in `Win11PrivacyToolkit_Log.txt`.
-- **Reversibility:** Prefer changes that can be undone (policy registry keys over destructive edits) and wire new toggles into the Restore Defaults path where applicable.
+- **Reversibility:** Prefer changes that can be undone (policy registry keys over destructive edits). Make every change through the tracked helpers (`Set-TrackedRegistryValue`, `Set-TrackedServiceStartup`, `Disable-TrackedScheduledTask`, `Set-TrackedMpPreference`) rather than calling `Set-ItemProperty`, `Set-Service` and friends directly. The helpers record the original value first, which is what lets Restore Defaults undo the change. A new kind of change needs a matching branch in `Restore-ChangeBackupEntry`.
 - **Safety over cleverness:** This tool runs as Administrator against real user machines. Favor explicit, readable code (`Test-Path` checks, `-ErrorAction SilentlyContinue` where failure is expected and non-fatal) over terse one-liners.
 - **No unrelated formatting changes** in a PR that's meant to fix one thing — keep diffs focused and reviewable.
 - **Comments:** only where the *why* isn't obvious (e.g. a specific registry key chosen to close a known attack vector) — not restating what the code does.
