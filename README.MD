@@ -5,7 +5,7 @@
 ![CI](https://img.shields.io/github/actions/workflow/status/willj4945/windows_privacy/psscriptanalyzer.yml?label=CI&style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 
-> **Windows 11 Privacy Toolkit** is a GUI-based PowerShell utility that helps users harden their privacy and security on Windows 11 — with no coding required. Changes are applied selectively via checkboxes, logged to disk, and reversible via a built-in restore point.
+> **Windows 11 Privacy Toolkit** is a GUI-based PowerShell utility that helps users harden their privacy and security on Windows 11 — with no coding required. Changes are applied selectively via checkboxes, logged to disk, and reversible: the toolkit records every original value it changes and makes a restore point before applying.
 
 🌐 **[Project website & one-click download](https://willj4945.github.io/windows_privacy/)**
 
@@ -15,13 +15,13 @@
 
 | Feature | Description |
 | --- | --- |
-| 🖥️ **WinForms GUI** | Tabbed interface — no command-line knowledge required |
+| 🖥️ **WPF GUI** | Tabbed interface — no command-line knowledge required |
 | 📊 **Privacy Scan & Score** | Live scan of your current system against all 21 settings below, with a percentage score and rating — rescans automatically after you apply changes |
 | 🔒 **Privacy hardening** | Disable telemetry, ads, tracking, Recall, Copilot, Cortana, and Bing |
 | 📢 **Ad & content controls** | Block suggested apps, lock screen ads, and tailored experiences |
 | 🛡️ **Security hardening** | Disable SMBv1, enable Network Protection and Controlled Folder Access, enforce UAC, block AutoRun |
 | 🗑️ **Debloating** | Remove common bloatware or all non-essential Microsoft Store apps |
-| ♻️ **Safe & reversible** | Creates a system restore point before applying changes; includes a Restore Defaults action |
+| ♻️ **Safe & reversible** | Automatically creates (and verifies) a system restore point before applying changes, and records the original value of every setting it changes so **Restore Defaults** puts back exactly what was there |
 | 📋 **Full audit log** | Every change is timestamped and written to `Documents\Win11PrivacyToolkit_Log.txt` |
 | ✅ **CI linting** | PSScriptAnalyzer runs on every push and pull request |
 
@@ -137,11 +137,10 @@ The GUI will open automatically. You must run as Administrator — the script wi
 ## 🧭 Usage
 
 1. On launch, the **Scan** tab shows your current Privacy Score
-2. Click **Create Restore Point** before making any changes (strongly recommended)
-3. Select the **Privacy**, **Services**, **Security**, or **Bloatware** tab
-4. Check or uncheck the settings you want to apply
-5. Click **Apply Selected** — a progress bar tracks each operation, then the Scan tab reopens with your updated score
-6. Restart when prompted for all changes to take effect
+2. Select the **Privacy**, **Services**, **Security**, or **Bloatware** tab
+3. Check or uncheck the settings you want to apply
+4. Click **Apply Selected** — the toolkit first creates a restore point (you can also make one any time with **Create Restore Point**), then a progress bar tracks each operation and the Scan tab reopens with your updated score
+5. Restart when prompted for all changes to take effect
 
 All applied changes are appended to:
 
@@ -149,7 +148,9 @@ All applied changes are appended to:
 C:\Users\<YourUser>\Documents\Win11PrivacyToolkit_Log.txt
 ```
 
-To undo registry and service changes, click **Restore Defaults** or roll back via the system restore point created in step 1.
+To undo changes, click **Restore Defaults**. Before changing anything, the toolkit records the original state of every registry value, service, scheduled task, Defender setting and Windows feature it touches (stored in `HKLM\SOFTWARE\Win11PrivacyToolkit`, which only administrators can write). Restore Defaults puts back exactly those values and nothing else, so policies set by you or your organization are left alone. Anything that can't be restored stays recorded so you can retry.
+
+Removed apps aren't covered by Restore Defaults; reinstall them from the Microsoft Store, or roll back with the system restore point. Changes made with versions before change tracking was added weren't recorded, so use System Restore for those.
 
 ---
 
@@ -193,7 +194,7 @@ they become the changelog.
 
 > **Use at your own risk.**
 > This script modifies Windows registry values, services, and optional features. While every option has been tested for safety, results may vary depending on your Windows build and configuration.
-> Always create a restore point before applying changes — the toolkit makes this easy with the button at the top of the window.
+> The toolkit creates a restore point automatically when you click **Apply Selected**. If Windows can't make one (usually because System Protection is turned off), it tells you and asks before continuing.
 > The "All Microsoft Store apps" removal option shows a confirmation list of exactly what will be removed before it runs — review it before clicking Yes.
 
 ---
