@@ -491,6 +491,10 @@ function Get-AppsToRemove {
     return @()
 }
 
+# Removes each app for every user account AND its provisioned copy (the one Windows
+# installs for new accounts and can bring back after feature updates), then checks
+# that it is really gone. Returns one result per app so the GUI can show what
+# happened instead of assuming success.
 function Remove-BloatApp {
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -498,9 +502,52 @@ function Remove-BloatApp {
         [string[]]$AppNames
     )
     $apps = if ($PSBoundParameters.ContainsKey('AppNames')) { $AppNames } else { Get-AppsToRemove -Mode $Mode }
+    if (-not $apps) { return }
+
+    $provisioned = @()
+    try {
+        $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+    } catch {
+        Log "Could not list provisioned apps (they may return for new user accounts): $_"
+    }
+
     foreach ($app in $apps) {
-        Get-AppxPackage -Name $app -AllUsers | Remove-AppxPackage -ErrorAction SilentlyContinue
-        Log "Removed app: $app"
+        $installed   = @(Get-AppxPackage -Name $app -AllUsers -ErrorAction SilentlyContinue)
+        $provMatches = @($provisioned | Where-Object { $_.DisplayName -eq $app })
+
+        if ($installed.Count -eq 0 -and $provMatches.Count -eq 0) {
+            Log "App not installed, skipped: $app"
+            [PSCustomObject]@{ Name = $app; Status = 'NotInstalled'; Detail = 'Was not installed.' }
+            continue
+        }
+        if (-not $PSCmdlet.ShouldProcess($app, 'Remove app for all users')) { continue }
+
+        $errors = [System.Collections.Generic.List[string]]::new()
+        foreach ($pkg in $installed) {
+            try {
+                $pkg | Remove-AppxPackage -AllUsers -ErrorAction Stop
+            } catch {
+                $errors.Add("$_")
+            }
+        }
+        foreach ($p in $provMatches) {
+            try {
+                Remove-AppxProvisionedPackage -Online -PackageName $p.PackageName -ErrorAction Stop | Out-Null
+            } catch {
+                $errors.Add("provisioned copy: $_")
+            }
+        }
+
+        $stillThere = @(Get-AppxPackage -Name $app -AllUsers -ErrorAction SilentlyContinue)
+        if ($stillThere.Count -eq 0) {
+            $detail = if ($errors.Count) { "Removed, with warnings: $($errors -join '; ')" } else { 'Removed for all users.' }
+            Log "Removed app: $app"
+            [PSCustomObject]@{ Name = $app; Status = 'Applied'; Detail = $detail }
+        } else {
+            $detail = if ($errors.Count) { $errors -join '; ' } else { 'Still installed after removal.' }
+            Log "FAILED to remove app: $app - $detail"
+            [PSCustomObject]@{ Name = $app; Status = 'Failed'; Detail = $detail }
+        }
     }
 
     # Removing the Xbox Game Bar packages leaves Windows still trying to hand off to the
@@ -510,6 +557,46 @@ function Remove-BloatApp {
     if ($apps | Where-Object { $_ -in $gameBarPackages }) {
         Disable-GameBarOverlay
     }
+}
+
+# =============================================================================
+# Apply with verification
+# Runs one hardening action, then re-checks the system with the matching
+# Test-*Hardened function so the result reflects what actually happened.
+# Errors inside the action are treated as failures instead of being ignored;
+# calls that are expected to fail harmlessly already pass -ErrorAction
+# SilentlyContinue explicitly, which still wins.
+# =============================================================================
+function Invoke-HardeningTask {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [string]$Test
+    )
+    $ErrorActionPreference = 'Stop'
+    try {
+        $output = @(& $Action)
+    } catch {
+        Log "FAILED: $Name - $_"
+        return [PSCustomObject]@{ Name = $Name; Status = 'Failed'; Detail = "$_" }
+    }
+
+    # Actions that report their own per-item results (app removal) pass them through.
+    $itemResults = @($output | Where-Object { $_ -and $_.PSObject.Properties['Status'] -and $_.PSObject.Properties['Name'] })
+    if ($itemResults.Count -gt 0) { return $itemResults }
+
+    if (-not $Test) {
+        Log "Done: $Name"
+        return [PSCustomObject]@{ Name = $Name; Status = 'Applied'; Detail = '' }
+    }
+
+    $verified = try { [bool](& $Test) } catch { $false }
+    if ($verified) {
+        Log "Verified: $Name"
+        return [PSCustomObject]@{ Name = $Name; Status = 'Applied'; Detail = '' }
+    }
+    Log "NOT VERIFIED: $Name - the change ran, but a follow-up check shows it is not in effect."
+    return [PSCustomObject]@{ Name = $Name; Status = 'NotVerified'; Detail = 'The change ran, but a follow-up check shows it is not in effect.' }
 }
 
 function Disable-GameBarOverlay {
@@ -563,6 +650,58 @@ function Restore-Default {
 # services used by its corresponding Disable-*/Enable-* setter above.
 # =============================================================================
 
+function Get-WindowsEditionId {
+    (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name 'EditionID' -ErrorAction SilentlyContinue).EditionID
+}
+
+# Microsoft only honors AllowTelemetry=0 ("Security") on Enterprise, Education
+# and Server editions. Home and Pro treat 0 as 1, so Required data is still sent.
+function Test-TelemetryFullyHonored {
+    $edition = Get-WindowsEditionId
+    return [bool]($edition -match 'Enterprise|Education|Server')
+}
+
+function Get-TelemetryScanNote {
+    if (Test-TelemetryFullyHonored) { return $null }
+    'Windows Home and Pro still send Required diagnostic data. Turning it off fully needs Enterprise or Education.'
+}
+
+# Defender settings only matter when Defender is the active antivirus. With another
+# antivirus installed, Defender runs in passive mode and ignores them.
+function Test-DefenderActive {
+    try {
+        $status = Get-MpComputerStatus -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($status.PSObject.Properties['AMRunningMode'] -and $status.AMRunningMode) {
+        return [bool]($status.AMRunningMode -eq 'Normal')
+    }
+    return [bool]$status.AntivirusEnabled
+}
+
+function Get-DefenderScanNote {
+    if (Test-DefenderActive) { return $null }
+    'Microsoft Defender is not your active antivirus, so this setting has no effect.'
+}
+
+function Test-CopilotAppInstalled {
+    return [bool](Get-AppxPackage -Name 'Microsoft.Copilot' -AllUsers -ErrorAction SilentlyContinue)
+}
+
+function Get-CopilotScanNote {
+    if (-not (Test-CopilotAppInstalled)) { return $null }
+    'The newer Copilot app is installed and is not covered by this policy. Uninstall it in Settings > Apps.'
+}
+
+function Get-Smb1FeatureState {
+    try {
+        return "$((Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction Stop).State)"
+    } catch {
+        return $null
+    }
+}
+
 function Test-TelemetryHardened {
     $telemetryOff = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry' -ErrorAction SilentlyContinue).AllowTelemetry -eq 0
     $serviceOff   = (Get-Service -Name 'DiagTrack' -ErrorAction SilentlyContinue).StartType -eq 'Disabled'
@@ -591,7 +730,9 @@ function Test-RecallHardened {
 
 function Test-WindowsCopilotHardened {
     $val = (Get-ItemProperty -Path 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -ErrorAction SilentlyContinue).TurnOffWindowsCopilot
-    return [bool]($val -eq 1)
+    # The policy only covers the old built-in Copilot. If the newer Copilot app is
+    # installed, Copilot is still there, so don't report it as off.
+    return [bool](($val -eq 1) -and -not (Test-CopilotAppInstalled))
 }
 
 function Test-CortanaAndBingSearchHardened {
@@ -636,13 +777,19 @@ function Test-DeliveryOptimizationHardened {
 }
 
 function Test-Smb1ProtocolHardened {
+    # The Windows feature is what actually provides SMB1, so trust its state when it
+    # can be read (it is off by default on Windows 11). Fall back to the registry
+    # switch only when the feature state is unavailable.
+    $state = Get-Smb1FeatureState
+    # DisablePending means it is off once Windows restarts.
+    if ($state) { return [bool]($state -in 'Disabled', 'DisablePending', 'DisabledWithPayloadRemoved') }
     $val = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1' -ErrorAction SilentlyContinue).SMB1
     return [bool]($val -eq 0)
 }
 
 function Test-NetworkProtectionHardened {
     try {
-        return [bool]((Get-MpPreference -ErrorAction Stop).EnableNetworkProtection -eq 1)
+        return [bool]((Test-DefenderActive) -and (Get-MpPreference -ErrorAction Stop).EnableNetworkProtection -eq 1)
     } catch {
         return $false
     }
@@ -650,7 +797,7 @@ function Test-NetworkProtectionHardened {
 
 function Test-ControlledFolderAccessHardened {
     try {
-        return [bool]((Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess -eq 1)
+        return [bool]((Test-DefenderActive) -and (Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess -eq 1)
     } catch {
         return $false
     }
@@ -679,12 +826,12 @@ function Test-GameBarOverlayHardened {
 
 function Get-PrivacyChecklist {
     @(
-        @{ Category = 'Tracking & Data Collection'; Name = 'Telemetry & Data Collection';      Test = 'Test-TelemetryHardened' }
+        @{ Category = 'Tracking & Data Collection'; Name = 'Telemetry & Data Collection';      Test = 'Test-TelemetryHardened'; Note = 'Get-TelemetryScanNote' }
         @{ Category = 'Tracking & Data Collection'; Name = 'Advertising ID';                    Test = 'Test-AdvertisingHardened' }
         @{ Category = 'Tracking & Data Collection'; Name = 'Location Services';                 Test = 'Test-LocationHardened' }
         @{ Category = 'Tracking & Data Collection'; Name = 'Activity History';                  Test = 'Test-ActivityHistoryHardened' }
         @{ Category = 'Tracking & Data Collection'; Name = 'Windows Recall';                    Test = 'Test-RecallHardened' }
-        @{ Category = 'Tracking & Data Collection'; Name = 'Windows Copilot';                   Test = 'Test-WindowsCopilotHardened' }
+        @{ Category = 'Tracking & Data Collection'; Name = 'Windows Copilot';                   Test = 'Test-WindowsCopilotHardened'; Note = 'Get-CopilotScanNote' }
         @{ Category = 'Tracking & Data Collection'; Name = 'Cortana & Bing Search';              Test = 'Test-CortanaAndBingSearchHardened' }
         @{ Category = 'Suggested Content & Ads';    Name = 'Suggested Apps & Promotions';        Test = 'Test-SuggestedContentHardened' }
         @{ Category = 'Suggested Content & Ads';    Name = 'Lock Screen Spotlight & Ads';        Test = 'Test-LockScreenAdHardened' }
@@ -694,8 +841,8 @@ function Get-PrivacyChecklist {
         @{ Category = 'Microsoft Services';         Name = 'Edge Sync & Telemetry';               Test = 'Test-EdgeSyncHardened' }
         @{ Category = 'Microsoft Services';         Name = 'Delivery Optimization P2P';            Test = 'Test-DeliveryOptimizationHardened' }
         @{ Category = 'Security Hardening';         Name = 'SMBv1 Disabled';                     Test = 'Test-Smb1ProtocolHardened' }
-        @{ Category = 'Security Hardening';         Name = 'Network Protection';                  Test = 'Test-NetworkProtectionHardened' }
-        @{ Category = 'Security Hardening';         Name = 'Controlled Folder Access';            Test = 'Test-ControlledFolderAccessHardened' }
+        @{ Category = 'Security Hardening';         Name = 'Network Protection';                  Test = 'Test-NetworkProtectionHardened'; Note = 'Get-DefenderScanNote' }
+        @{ Category = 'Security Hardening';         Name = 'Controlled Folder Access';            Test = 'Test-ControlledFolderAccessHardened'; Note = 'Get-DefenderScanNote' }
         @{ Category = 'Security Hardening';         Name = 'UAC Maximum Level';                   Test = 'Test-UacMaxHardened' }
         @{ Category = 'Security Hardening';         Name = 'AutoRun Disabled';                    Test = 'Test-AutoRunHardened' }
         @{ Category = 'Bloatware Removal';          Name = 'Common Bloatware Removed';            Test = 'Test-BloatwareHardened' }
@@ -705,10 +852,15 @@ function Get-PrivacyChecklist {
 
 function Invoke-PrivacyScan {
     $results = foreach ($c in Get-PrivacyChecklist) {
+        $note = $null
+        if ($c.Note) {
+            $note = try { & $c.Note } catch { $null }
+        }
         [PSCustomObject]@{
             Category = $c.Category
             Name     = $c.Name
             Passed   = [bool](& $c.Test)
+            Note     = $note
         }
     }
 
