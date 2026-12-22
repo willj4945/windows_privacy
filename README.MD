@@ -33,6 +33,13 @@
 
 Opens automatically when the app launches and shows your current Privacy Score — the percentage of the 21 settings below that are already hardened, with a color-coded rating (Excellent / Good / Fair / Needs Attention). Click **Run Scan** any time, or apply changes on the other tabs and the score refreshes automatically so you can see it improve.
 
+The scan tries not to overstate your protection. Some rows carry a **Note** (hover a row to read it):
+
+- **Telemetry:** on Windows Home and Pro, Microsoft still collects Required diagnostic data even with telemetry set to its lowest level. Only Enterprise and Education honor the off setting fully.
+- **Network Protection / Controlled Folder Access:** these only count when Microsoft Defender is your active antivirus. With another antivirus installed, Defender ignores them.
+- **Windows Copilot:** the policy only covers the original built-in Copilot, so the check fails if the newer Copilot app is installed.
+- **SMBv1:** judged by the actual Windows feature state (off by default on Windows 11), not just a registry switch.
+
 ### Privacy Tab
 
 | Setting | Action |
@@ -74,7 +81,7 @@ Opens automatically when the app launches and shows your current Privacy Score �
 | Option | Action |
 | --- | --- |
 | Skip | No app removal |
-| Common bloatware | Removes Xbox, Teams (consumer), News, Clipchamp, YourPhone, Feedback Hub, BingWeather, Game Bar, and more |
+| Common bloatware | Removes (for every user account, including the copy Windows installs for new accounts) Xbox, Teams (consumer), News, Clipchamp, YourPhone, Feedback Hub, BingWeather, Game Bar, and more |
 | All Microsoft Store apps | Removes non-essential Microsoft-published apps only — see below |
 
 **"All Microsoft Store apps" is scoped for safety.** It only ever considers packages published by Microsoft (third-party Store games and dev tools you installed yourself are never touched, since they carry a different publisher). It also skips a built-in protected list of Windows shell, sign-in, security, and runtime-framework components (e.g. Start Menu, lock screen, credential prompts, Defender's UI, VCLibs/.NET runtime packages) plus a few Microsoft-published dev tools worth keeping by default (Windows Terminal, PowerShell, Dev Home, WSL, VS Code). Before anything is removed, a confirmation dialog lists every app that matched with a checkbox next to each one — all checked by default, but you can uncheck (or use Select All / Select None) to keep anything you don't want removed before confirming.
@@ -139,7 +146,7 @@ The GUI will open automatically. You must run as Administrator — the script wi
 1. On launch, the **Scan** tab shows your current Privacy Score
 2. Select the **Privacy**, **Services**, **Security**, or **Bloatware** tab
 3. Check or uncheck the settings you want to apply
-4. Click **Apply Selected** — the toolkit first creates a restore point (you can also make one any time with **Create Restore Point**), then a progress bar tracks each operation and the Scan tab reopens with your updated score
+4. Click **Apply Selected** — the toolkit first creates a restore point (you can also make one any time with **Create Restore Point**), then a progress bar tracks each operation. Every change is re-checked afterwards, and a summary tells you which changes were confirmed and which failed or didn't take effect (with details in the log). The Scan tab then reopens with your updated score
 5. Restart when prompted for all changes to take effect
 
 All applied changes are appended to:

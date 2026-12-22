@@ -485,12 +485,14 @@ $mainXamlTemplate = @'
                                 <GridViewColumn Header="Category" Width="140" DisplayMemberBinding="{Binding Category}"/>
                                 <GridViewColumn Header="Setting" Width="220" DisplayMemberBinding="{Binding Setting}"/>
                                 <GridViewColumn Header="Status" Width="90" DisplayMemberBinding="{Binding Status}"/>
+                                <GridViewColumn Header="Note" Width="260" DisplayMemberBinding="{Binding Note}"/>
                             </GridView>
                         </ListView.View>
                         <ListView.ItemContainerStyle>
                             <Style TargetType="ListViewItem">
                                 <Setter Property="Background" Value="Transparent"/>
                                 <Setter Property="Padding" Value="4,3"/>
+                                <Setter Property="ToolTip" Value="{Binding Note}"/>
                                 <Style.Triggers>
                                     <Trigger Property="IsMouseOver" Value="True">
                                         <Setter Property="Background" Value="{StaticResource ControlHoverBrush}"/>
@@ -699,6 +701,7 @@ function Update-ScanUI {
             Setting  = $r.Name
             Status   = if ($r.Passed) { 'Hardened' } else { 'Not Hardened' }
             Passed   = $r.Passed
+            Note     = $r.Note
         })
     }
 
@@ -727,28 +730,30 @@ $btnRestorePoint.Add_Click({
 })
 
 $btnApply.Add_Click({
-    $taskList = [System.Collections.Generic.List[scriptblock]]::new()
-    if ($chkTelemetry.IsChecked)        { $taskList.Add({ Disable-Telemetry }) }
-    if ($chkAdvertising.IsChecked)      { $taskList.Add({ Disable-Advertising }) }
-    if ($chkLocation.IsChecked)         { $taskList.Add({ Disable-Location }) }
-    if ($chkActivity.IsChecked)         { $taskList.Add({ Disable-ActivityHistory }) }
-    if ($chkRecall.IsChecked)           { $taskList.Add({ Disable-Recall }) }
-    if ($chkCopilot.IsChecked)          { $taskList.Add({ Disable-WindowsCopilot }) }
-    if ($chkBingSearch.IsChecked)       { $taskList.Add({ Disable-CortanaAndBingSearch }) }
-    if ($chkSuggestedContent.IsChecked) { $taskList.Add({ Disable-SuggestedContent }) }
-    if ($chkLockScreenAds.IsChecked)    { $taskList.Add({ Disable-LockScreenAd }) }
-    if ($chkTailoredExp.IsChecked)      { $taskList.Add({ Disable-TailoredExperience }) }
-    if ($chkOneDrive.IsChecked)         { $taskList.Add({ Disable-OneDrive }) }
-    if ($chkBackground.IsChecked)       { $taskList.Add({ Disable-BackgroundApp }) }
-    if ($chkEdge.IsChecked)             { $taskList.Add({ Disable-EdgeSync }) }
-    if ($chkDeliveryOpt.IsChecked)      { $taskList.Add({ Disable-DeliveryOptimizationP2P }) }
-    if ($chkSmb1.IsChecked)             { $taskList.Add({ Disable-Smb1Protocol }) }
-    if ($chkNetProtect.IsChecked)       { $taskList.Add({ Enable-NetworkProtection }) }
-    if ($chkCfa.IsChecked)              { $taskList.Add({ Enable-ControlledFolderAccess }) }
-    if ($chkUac.IsChecked)              { $taskList.Add({ Set-UacMax }) }
-    if ($chkAutoRun.IsChecked)          { $taskList.Add({ Disable-AutoRun }) }
+    # Each task pairs an action with the scan check that confirms it took effect.
+    $taskList = [System.Collections.Generic.List[hashtable]]::new()
+    $add = { param($n, $a, $t) $taskList.Add(@{ Name = $n; Action = $a; Test = $t }) }
+    if ($chkTelemetry.IsChecked)        { & $add 'Telemetry & Data Collection' { Disable-Telemetry }               'Test-TelemetryHardened' }
+    if ($chkAdvertising.IsChecked)      { & $add 'Advertising ID'              { Disable-Advertising }             'Test-AdvertisingHardened' }
+    if ($chkLocation.IsChecked)         { & $add 'Location Services'           { Disable-Location }                'Test-LocationHardened' }
+    if ($chkActivity.IsChecked)         { & $add 'Activity History'            { Disable-ActivityHistory }         'Test-ActivityHistoryHardened' }
+    if ($chkRecall.IsChecked)           { & $add 'Windows Recall'              { Disable-Recall }                  'Test-RecallHardened' }
+    if ($chkCopilot.IsChecked)          { & $add 'Windows Copilot'             { Disable-WindowsCopilot }          'Test-WindowsCopilotHardened' }
+    if ($chkBingSearch.IsChecked)       { & $add 'Cortana & Bing Search'       { Disable-CortanaAndBingSearch }    'Test-CortanaAndBingSearchHardened' }
+    if ($chkSuggestedContent.IsChecked) { & $add 'Suggested Apps & Promotions' { Disable-SuggestedContent }        'Test-SuggestedContentHardened' }
+    if ($chkLockScreenAds.IsChecked)    { & $add 'Lock Screen Spotlight & Ads' { Disable-LockScreenAd }            'Test-LockScreenAdHardened' }
+    if ($chkTailoredExp.IsChecked)      { & $add 'Tailored Experiences'        { Disable-TailoredExperience }      'Test-TailoredExperienceHardened' }
+    if ($chkOneDrive.IsChecked)         { & $add 'OneDrive Integration'        { Disable-OneDrive }                'Test-OneDriveHardened' }
+    if ($chkBackground.IsChecked)       { & $add 'Background Apps'             { Disable-BackgroundApp }           'Test-BackgroundAppHardened' }
+    if ($chkEdge.IsChecked)             { & $add 'Edge Sync & Telemetry'       { Disable-EdgeSync }                'Test-EdgeSyncHardened' }
+    if ($chkDeliveryOpt.IsChecked)      { & $add 'Delivery Optimization P2P'   { Disable-DeliveryOptimizationP2P } 'Test-DeliveryOptimizationHardened' }
+    if ($chkSmb1.IsChecked)             { & $add 'Disable SMBv1'               { Disable-Smb1Protocol }            'Test-Smb1ProtocolHardened' }
+    if ($chkNetProtect.IsChecked)       { & $add 'Network Protection'          { Enable-NetworkProtection }        'Test-NetworkProtectionHardened' }
+    if ($chkCfa.IsChecked)              { & $add 'Controlled Folder Access'    { Enable-ControlledFolderAccess }   'Test-ControlledFolderAccessHardened' }
+    if ($chkUac.IsChecked)              { & $add 'UAC Maximum Level'           { Set-UacMax }                      'Test-UacMaxHardened' }
+    if ($chkAutoRun.IsChecked)          { & $add 'Disable AutoRun'             { Disable-AutoRun }                 'Test-AutoRunHardened' }
     if ($rdBloatCommon.IsChecked) {
-        $taskList.Add({ Remove-BloatApp -Mode 1 })
+        & $add 'Remove common bloatware' { Remove-BloatApp -Mode 1 } $null
     } elseif ($rdBloatAll.IsChecked) {
         $appsToRemove = Get-AppsToRemove -Mode 2
         if ($appsToRemove.Count -gt 0) {
@@ -763,7 +768,7 @@ $btnApply.Add_Click({
                 return
             }
             $selectedApps = $confirm.SelectedApps
-            $taskList.Add({ Remove-BloatApp -AppNames $selectedApps })
+            & $add 'Remove selected apps' { Remove-BloatApp -AppNames $selectedApps } $null
         }
     }
 
@@ -806,26 +811,48 @@ $btnApply.Add_Click({
     $progressBar.Maximum          = $taskList.Count
     $progressBar.Value            = 0
 
+    $results = [System.Collections.Generic.List[object]]::new()
     foreach ($task in $taskList) {
-        $lblStatus.Text = "Status: Working..."
+        $lblStatus.Text = "Status: $($task.Name)..."
         Invoke-UIRefresh
-        & $task
+        foreach ($r in @(Invoke-HardeningTask -Name $task.Name -Action $task.Action -Test $task.Test)) { $results.Add($r) }
         $progressBar.Value++
         Invoke-UIRefresh
     }
 
-    $lblStatus.Text               = "Status: Done. Log saved to: $LogFile"
+    $applied     = @($results | Where-Object Status -eq 'Applied')
+    $problems    = @($results | Where-Object { $_.Status -in 'Failed', 'NotVerified' })
+    $notInstalled = @($results | Where-Object Status -eq 'NotInstalled')
+
     $btnApply.IsEnabled           = $true
     $btnRestoreDefaults.IsEnabled = $true
 
     Update-ScanUI
     $tabCtrl.SelectedIndex = 0
 
-    [System.Windows.MessageBox]::Show(
-        "All selected changes have been applied.`n`nA restart is recommended to complete the changes.",
-        "Complete",
-        [System.Windows.MessageBoxButton]::OK,
-        [System.Windows.MessageBoxImage]::Information)
+    $summary = "$($applied.Count) change(s) applied and confirmed."
+    if ($notInstalled.Count) { $summary += "`n$($notInstalled.Count) app(s) were already not installed." }
+    if ($problems.Count -eq 0) {
+        $lblStatus.Text = "Status: Done. $($applied.Count) applied and confirmed. Log: $LogFile"
+        [System.Windows.MessageBox]::Show(
+            "$summary`n`nA restart is recommended to complete the changes.",
+            "Complete",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Information)
+    } else {
+        $lblStatus.Text = "Status: Done with problems. $($applied.Count) applied, $($problems.Count) not applied. Log: $LogFile"
+        $shown = $problems | Select-Object -First 12
+        $lines = ($shown | ForEach-Object {
+            $label = if ($_.Status -eq 'Failed') { 'failed' } else { 'did not take effect' }
+            "  - $($_.Name): $label"
+        }) -join "`n"
+        if ($problems.Count -gt $shown.Count) { $lines += "`n  ...and $($problems.Count - $shown.Count) more" }
+        [System.Windows.MessageBox]::Show(
+            "$summary`n`n$($problems.Count) change(s) were NOT applied:`n$lines`n`nDetails are in the log:`n$LogFile`n`nA restart is recommended for the changes that did apply.",
+            "Some Changes Not Applied",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Warning)
+    }
 })
 
 $btnRestoreDefaults.Add_Click({

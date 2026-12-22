@@ -36,6 +36,9 @@ BeforeEach {
     Mock Get-ScheduledTask            {}
     Mock Get-WindowsOptionalFeature   {}
     Mock Get-ComputerRestorePoint     {}
+    Mock Get-MpComputerStatus         { [PSCustomObject]@{ AMRunningMode = 'Normal' } }
+    Mock Get-AppxProvisionedPackage   {}
+    Mock Remove-AppxProvisionedPackage {}
 
     # Keep the change backup in memory instead of the real HKLM key.
     $script:BackupStore = $null
@@ -1081,6 +1084,157 @@ Describe 'Invoke-PrivacyScan' {
     It 'logs a summary line' {
         Invoke-PrivacyScan
         Should -Invoke Log -ParameterFilter { $msg -like 'Privacy Scan: 2/4*' }
+    }
+}
+
+# ---------------------------------------------------------------------------
+Describe 'Invoke-HardeningTask' {
+    It 'reports Applied when the follow-up check passes' {
+        function Test-StubPass { $true }
+        $r = Invoke-HardeningTask -Name 'Thing' -Action { } -Test 'Test-StubPass'
+        $r.Status | Should -Be 'Applied'
+        Should -Invoke Log -ParameterFilter { $msg -eq 'Verified: Thing' }
+    }
+    It 'reports NotVerified when the change ran but the check still fails' {
+        function Test-StubFail { $false }
+        $r = Invoke-HardeningTask -Name 'Thing' -Action { } -Test 'Test-StubFail'
+        $r.Status | Should -Be 'NotVerified'
+        Should -Invoke Log -ParameterFilter { $msg -like 'NOT VERIFIED: Thing*' }
+    }
+    It 'reports Failed when the action throws' {
+        $r = Invoke-HardeningTask -Name 'Thing' -Action { throw 'Access denied' } -Test 'Test-StubPass'
+        $r.Status | Should -Be 'Failed'
+        $r.Detail | Should -BeLike '*Access denied*'
+        Should -Invoke Log -ParameterFilter { $msg -like 'FAILED: Thing*' }
+    }
+    It 'reports Failed when the action hits an ordinary (non-terminating) error' {
+        $r = Invoke-HardeningTask -Name 'Thing' -Action { Write-Error 'Registry write refused' } -Test 'Test-StubPass'
+        $r.Status | Should -Be 'Failed'
+    }
+    It 'still allows errors the action explicitly ignores' {
+        function Test-StubPass { $true }
+        $r = Invoke-HardeningTask -Name 'Thing' -Action { Write-Error 'expected' -ErrorAction SilentlyContinue } -Test 'Test-StubPass'
+        $r.Status | Should -Be 'Applied'
+    }
+    It 'reports a registry write failure inside a real setter as Failed' {
+        Mock Set-ItemProperty { Write-Error 'Requested registry access is not allowed.' }
+        $r = Invoke-HardeningTask -Name 'Advertising ID' -Action { Disable-Advertising } -Test 'Test-AdvertisingHardened'
+        $r.Status | Should -Be 'Failed'
+    }
+    It 'passes through per-item results from actions that report their own' {
+        $r = @(Invoke-HardeningTask -Name 'Apps' -Action {
+            [PSCustomObject]@{ Name = 'A'; Status = 'Applied'; Detail = '' }
+            [PSCustomObject]@{ Name = 'B'; Status = 'Failed';  Detail = 'x' }
+        })
+        $r.Count     | Should -Be 2
+        $r[1].Status | Should -Be 'Failed'
+    }
+}
+
+# ---------------------------------------------------------------------------
+Describe 'Remove-BloatApp results' {
+    BeforeEach {
+        $script:AppxCalls = 0
+        $pkg = [PSCustomObject]@{ Name = 'Microsoft.BingNews'; PackageFullName = 'Microsoft.BingNews_1.0_x64' }
+    }
+    It 'removes the app for all users and confirms it is gone' {
+        Mock Get-AppxPackage { $script:AppxCalls++; if ($script:AppxCalls -eq 1) { $pkg } }
+        $r = @(Remove-BloatApp -AppNames @('Microsoft.BingNews'))
+        Should -Invoke Remove-AppxPackage -ParameterFilter { $AllUsers -eq $true }
+        $r[0].Status | Should -Be 'Applied'
+    }
+    It 'also removes the provisioned copy so it does not come back' {
+        Mock Get-AppxPackage { $script:AppxCalls++; if ($script:AppxCalls -eq 1) { $pkg } }
+        Mock Get-AppxProvisionedPackage { [PSCustomObject]@{ DisplayName = 'Microsoft.BingNews'; PackageName = 'Microsoft.BingNews_1.0_neutral' } }
+        Remove-BloatApp -AppNames @('Microsoft.BingNews') | Out-Null
+        Should -Invoke Remove-AppxProvisionedPackage -ParameterFilter { $PackageName -eq 'Microsoft.BingNews_1.0_neutral' }
+    }
+    It 'removes a provisioned-only app even when no user has it installed' {
+        Mock Get-AppxProvisionedPackage { [PSCustomObject]@{ DisplayName = 'Microsoft.BingNews'; PackageName = 'Microsoft.BingNews_1.0_neutral' } }
+        $r = @(Remove-BloatApp -AppNames @('Microsoft.BingNews'))
+        Should -Invoke Remove-AppxProvisionedPackage -Times 1
+        $r[0].Status | Should -Be 'Applied'
+    }
+    It 'reports Failed, and does not log success, when the app is still installed' {
+        Mock Get-AppxPackage { $pkg }
+        Mock Remove-AppxPackage { throw 'Package is in use' }
+        $r = @(Remove-BloatApp -AppNames @('Microsoft.BingNews'))
+        $r[0].Status | Should -Be 'Failed'
+        $r[0].Detail | Should -BeLike '*in use*'
+        Should -Invoke Log -Times 0 -ParameterFilter { $msg -eq 'Removed app: Microsoft.BingNews' }
+    }
+    It 'reports NotInstalled for apps that are not there' {
+        $r = @(Remove-BloatApp -AppNames @('Microsoft.BingNews'))
+        $r[0].Status | Should -Be 'NotInstalled'
+        Should -Invoke Remove-AppxPackage -Times 0
+    }
+}
+
+# ---------------------------------------------------------------------------
+Describe 'Honest scan checks' {
+    Context 'telemetry on Home and Pro' {
+        It 'adds a note on Pro, where AllowTelemetry=0 still sends Required data' {
+            Mock Get-ItemProperty { [PSCustomObject]@{ EditionID = 'Professional' } } -ParameterFilter { $Name -eq 'EditionID' }
+            Get-TelemetryScanNote | Should -BeLike '*Required diagnostic data*'
+        }
+        It 'adds no note on Enterprise' {
+            Mock Get-ItemProperty { [PSCustomObject]@{ EditionID = 'Enterprise' } } -ParameterFilter { $Name -eq 'EditionID' }
+            Get-TelemetryScanNote | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'Defender settings with another antivirus' {
+        BeforeEach {
+            Mock Get-MpComputerStatus { [PSCustomObject]@{ AMRunningMode = 'Passive Mode' } }
+            Mock Get-MpPreference { [PSCustomObject]@{ EnableNetworkProtection = 1; EnableControlledFolderAccess = 1 } }
+        }
+        It 'does not count Network Protection when Defender is passive' {
+            Test-NetworkProtectionHardened | Should -Be $false
+        }
+        It 'does not count Controlled Folder Access when Defender is passive' {
+            Test-ControlledFolderAccessHardened | Should -Be $false
+        }
+        It 'explains why in a note' {
+            Get-DefenderScanNote | Should -BeLike '*not your active antivirus*'
+        }
+    }
+
+    Context 'Copilot' {
+        It 'does not report Copilot as off when the newer Copilot app is installed' {
+            Mock Get-ItemProperty { [PSCustomObject]@{ TurnOffWindowsCopilot = 1 } } -ParameterFilter {
+                $Path -eq 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot'
+            }
+            Mock Get-AppxPackage { [PSCustomObject]@{ Name = 'Microsoft.Copilot' } } -ParameterFilter { $Name -eq 'Microsoft.Copilot' }
+            Test-WindowsCopilotHardened | Should -Be $false
+            Get-CopilotScanNote | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context 'SMBv1 uses the Windows feature state' {
+        It 'passes when the feature is off, even without the registry switch' {
+            Mock Get-WindowsOptionalFeature { [PSCustomObject]@{ State = 'Disabled' } }
+            Test-Smb1ProtocolHardened | Should -Be $true
+        }
+        It 'passes when the feature is off pending a restart' {
+            Mock Get-WindowsOptionalFeature { [PSCustomObject]@{ State = 'DisablePending' } }
+            Test-Smb1ProtocolHardened | Should -Be $true
+        }
+        It 'fails when the feature is still on, even with the registry switch set' {
+            Mock Get-WindowsOptionalFeature { [PSCustomObject]@{ State = 'Enabled' } }
+            Mock Get-ItemProperty { [PSCustomObject]@{ SMB1 = 0 } } -ParameterFilter {
+                $Path -eq 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+            }
+            Test-Smb1ProtocolHardened | Should -Be $false
+        }
+    }
+
+    Context 'Invoke-PrivacyScan' {
+        It 'carries each check''s note into the results' {
+            function Test-StubPass { $true }
+            function Get-StubNote { 'heads up' }
+            Mock Get-PrivacyChecklist { @(@{ Category = 'A'; Name = 'One'; Test = 'Test-StubPass'; Note = 'Get-StubNote' }) }
+            (Invoke-PrivacyScan).Results[0].Note | Should -Be 'heads up'
+        }
     }
 }
 
